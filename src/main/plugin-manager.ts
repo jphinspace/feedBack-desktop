@@ -67,17 +67,29 @@ const NESTED_PLUGIN_SCAN_IGNORE = new Set(['.git', '.github', 'node_modules']);
 
 // Returns the one immediate subdirectory of `dir` that carries plugin.json,
 // or null if there isn't exactly one (ambiguous).
-function findNestedPluginDir(dir: string): string | null {
+export function findNestedPluginDir(dir: string): string | null {
     let entries: fs.Dirent[];
     try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
         return null;
     }
+    // isDirectory() on a Dirent reflects the raw entry type and is false for
+    // a symlink (even one resolving to a directory), so a malicious repo
+    // can't use a symlinked "directory" here to point findNestedPluginDir
+    // outside the clone. plugin.json itself is checked with lstatSync
+    // (not existsSync) for the same reason — a symlinked plugin.json could
+    // otherwise pull in an arbitrary local file's contents.
     const candidates = entries
         .filter((e) => e.isDirectory() && !NESTED_PLUGIN_SCAN_IGNORE.has(e.name))
         .map((e) => path.join(dir, e.name))
-        .filter((p) => fs.existsSync(path.join(p, 'plugin.json')));
+        .filter((p) => {
+            try {
+                return fs.lstatSync(path.join(p, 'plugin.json')).isFile();
+            } catch {
+                return false;
+            }
+        });
     return candidates.length === 1 ? candidates[0] : null;
 }
 
