@@ -59,7 +59,40 @@ interface InstalledPlugin {
     version: string;
 }
 
-async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
+// Some plugin repos nest the real plugin one level down instead of at the
+// repo root (e.g. feedpak-naming-plugin/feedpak_naming/plugin.json) — a
+// clone of just the repo root leaves plugin.json nowhere the Python loader
+// looks. See findNestedPluginDir below.
+const NESTED_PLUGIN_SCAN_IGNORE = new Set(['.git', '.github', 'node_modules']);
+
+// Returns the one immediate subdirectory of `dir` that carries plugin.json,
+// or null if there isn't exactly one (ambiguous).
+function findNestedPluginDir(dir: string): string | null {
+    let entries: fs.Dirent[];
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+        return null;
+    }
+    const candidates = entries
+        .filter((e) => e.isDirectory() && !NESTED_PLUGIN_SCAN_IGNORE.has(e.name))
+        .map((e) => path.join(dir, e.name))
+        .filter((p) => fs.existsSync(path.join(p, 'plugin.json')));
+    return candidates.length === 1 ? candidates[0] : null;
+}
+
+// Git working-tree root for a plugin directory — the symlink's resolved
+// parent for a nested install (see installPlugin), otherwise itself.
+function gitRootFor(pluginPath: string): string {
+    try {
+        if (fs.lstatSync(pluginPath).isSymbolicLink()) {
+            return path.dirname(fs.realpathSync(pluginPath));
+        }
+    } catch { /* fall through */ }
+    return pluginPath;
+}
+
+export async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
     const pluginsDir = getPluginsDir();
     const plugins: InstalledPlugin[] = [];
 
@@ -82,7 +115,8 @@ async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
         } catch { /* broken symlink or unreadable entry */ }
         if (!isDir) continue;
         const manifestPath = path.join(pluginPath, 'plugin.json');
-        const gitDir = path.join(pluginPath, '.git');
+        const gitRoot = gitRootFor(pluginPath);
+        const gitDir = path.join(gitRoot, '.git');
 
         let manifest = null;
         try {
@@ -96,7 +130,7 @@ async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
         // Try to get git version info
         if (fs.existsSync(gitDir)) {
             try {
-                const hash = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], pluginPath);
+                const hash = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], gitRoot);
                 version = `${version} (${hash})`;
             } catch { /* not a git repo */ }
         }
@@ -113,7 +147,7 @@ async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
     return plugins;
 }
 
-async function installPlugin(gitUrl: string, name?: string): Promise<{ success: boolean; message: string }> {
+export async function installPlugin(gitUrl: string, name?: string): Promise<{ success: boolean; message: string }> {
     const pluginsDir = getPluginsDir();
 
     if (typeof gitUrl !== 'string' || !isValidGitUrl(gitUrl)) {
@@ -139,10 +173,27 @@ async function installPlugin(gitUrl: string, name?: string): Promise<{ success: 
     try {
         await execFileAsync('git', ['clone', gitUrl, targetDir]);
 
-        // Verify it has a plugin.json
+        // No plugin.json at the root — symlink in the nested plugin folder
+        // (if any) so the Python loader can find it. The clone itself stays
+        // put; the loader ignores directories with no manifest.
         const manifestPath = path.join(targetDir, 'plugin.json');
         if (!fs.existsSync(manifestPath)) {
-            console.warn(`[plugins] Warning: ${name} has no plugin.json — may not be a valid Slopsmith plugin`);
+            const nested = findNestedPluginDir(targetDir);
+            if (nested) {
+                const linkName = path.basename(nested);
+                const linkPath = resolveSafePluginDir(pluginsDir, linkName);
+                if (!linkPath) {
+                    fs.rmSync(targetDir, { recursive: true });
+                    return { success: false, message: `Plugin subfolder name "${linkName}" is invalid` };
+                }
+                if (fs.existsSync(linkPath)) {
+                    fs.rmSync(targetDir, { recursive: true });
+                    return { success: false, message: `Plugin directory "${linkName}" already exists` };
+                }
+                fs.symlinkSync(nested, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+                return { success: true, message: `Installed "${linkName}" successfully. Restart to activate.` };
+            }
+            console.warn(`[plugins] Warning: ${name} has no plugin.json (checked its root and one level down) — may not be a valid Slopsmith plugin`);
         }
 
         return { success: true, message: `Installed "${name}" successfully. Restart to activate.` };
@@ -153,7 +204,7 @@ async function installPlugin(gitUrl: string, name?: string): Promise<{ success: 
     }
 }
 
-async function removePlugin(name: string): Promise<{ success: boolean; message: string }> {
+export async function removePlugin(name: string): Promise<{ success: boolean; message: string }> {
     const pluginsDir = getPluginsDir();
     const targetDir = resolveSafePluginDir(pluginsDir, name);
     if (!targetDir) {
@@ -164,15 +215,25 @@ async function removePlugin(name: string): Promise<{ success: boolean; message: 
         return { success: false, message: `Plugin "${name}" not found` };
     }
 
+    // A nested-shape install (see installPlugin) is a symlink into a wrapper
+    // clone under pluginsDir — remove that too so it doesn't linger as an
+    // orphan. realpath both sides: gitRootFor resolves through
+    // fs.realpathSync, which can normalize pluginsDir itself too (e.g.
+    // macOS's /var -> /private/var).
+    const gitRoot = gitRootFor(targetDir);
+    const realPluginsDir = fs.realpathSync(pluginsDir);
+    const wrapperDir = gitRoot !== targetDir && path.dirname(gitRoot) === realPluginsDir ? gitRoot : null;
+
     try {
         fs.rmSync(targetDir, { recursive: true });
+        if (wrapperDir && fs.existsSync(wrapperDir)) fs.rmSync(wrapperDir, { recursive: true });
         return { success: true, message: `Removed "${name}". Restart to take effect.` };
     } catch (e: any) {
         return { success: false, message: `Failed to remove: ${e.message}` };
     }
 }
 
-async function updatePlugin(name: string): Promise<{ success: boolean; message: string }> {
+export async function updatePlugin(name: string): Promise<{ success: boolean; message: string }> {
     const pluginsDir = getPluginsDir();
     const targetDir = resolveSafePluginDir(pluginsDir, name);
     if (!targetDir) {
@@ -183,12 +244,13 @@ async function updatePlugin(name: string): Promise<{ success: boolean; message: 
         return { success: false, message: `Plugin "${name}" not found` };
     }
 
-    if (!fs.existsSync(path.join(targetDir, '.git'))) {
+    const gitRoot = gitRootFor(targetDir);
+    if (!fs.existsSync(path.join(gitRoot, '.git'))) {
         return { success: false, message: `Plugin "${name}" is not a git repository — cannot update` };
     }
 
     try {
-        const output = await execFileAsync('git', ['pull'], targetDir);
+        const output = await execFileAsync('git', ['pull'], gitRoot);
         if (output.includes('Already up to date')) {
             return { success: true, message: `"${name}" is already up to date` };
         }
